@@ -93,6 +93,21 @@ typedef struct {
 } combined_alloc_info_t;
 
 
+// mem_target_pids 按 tgid 过滤堆 profiling。内存 uprobe 现在按文件（inode）挂载
+// 而非按 pid 挂载，因此由内核侧在此判断当前进程是否应被采样。仅出现在此 map 中
+// 的 tgid 会被跟踪。
+bpf_map_def SEC("maps") mem_target_pids = {
+  .type        = BPF_MAP_TYPE_HASH,
+  .key_size    = sizeof(u32),
+  .value_size  = sizeof(u8),
+  .max_entries = 10000,
+};
+
+static inline __attribute__((__always_inline__)) bool mem_should_trace_pid(u32 pid)
+{
+  return bpf_map_lookup_elem(&mem_target_pids, &pid) != NULL;
+}
+
 bpf_map_def SEC("maps") size_record = {
   .type        = BPF_MAP_TYPE_HASH,
   .key_size    = sizeof(u64),
@@ -122,7 +137,10 @@ bpf_map_def SEC("maps") memptrs = {
 };
 
 static inline __attribute__((__always_inline__)) int alloc_enter(struct pt_regs *ctx, size_t size, u32 type_index) {
-    u32 tid = bpf_get_current_pid_tgid();
+    u64 id = bpf_get_current_pid_tgid();
+    u32 tid = id & 0xFFFFFFFF;
+    if (!mem_should_trace_pid(id >> 32))
+        return 0;
     u32 memKey = 1;
     SystemConfig *memcfg = bpf_map_lookup_elem(&system_config, &memKey);
     if (memcfg && memcfg->mem_profile_threshold > 0) {
@@ -146,6 +164,8 @@ static inline __attribute__((__always_inline__)) int alloc_enter(struct pt_regs 
 
 static inline __attribute__((__always_inline__)) u64 alloc_exit2(struct pt_regs *ctx, u64 address, u32 type_index) {
     u64 id  = bpf_get_current_pid_tgid();
+    if (!mem_should_trace_pid(id >> 32))
+        return 0;
     u32 tid = id & 0xFFFFFFFF;
     u64 key = (u64)type_index << 32 | tid;
     u64* size64 = bpf_map_lookup_elem(&size_record, &key);
@@ -169,11 +189,13 @@ static inline __attribute__((__always_inline__)) int alloc_exit(struct pt_regs *
 }
 
 static inline __attribute__((__always_inline__)) u64 free_entry(struct pt_regs *ctx, void *address) {
+    u64 id = bpf_get_current_pid_tgid();
+    if (!mem_should_trace_pid(id >> 32))
+        return 0;
     u64 addr = (u64)address;
     size_t* s = bpf_map_lookup_elem(&alloc_infos, &addr);
     if (!s)
         return 0;
-    u64 id  = bpf_get_current_pid_tgid();
     u32 pid = id >> 32;
     u32 tid = id & 0xFFFFFFFF;
     bpf_map_delete_elem(&alloc_infos, &addr);
@@ -239,11 +261,14 @@ int munmap_enter(struct pt_regs *ctx) {
 
 SEC("uprobe/posix_memalign")
 int posix_memalign_enter(struct pt_regs *ctx) {
+    u64 id = bpf_get_current_pid_tgid();
+    if (!mem_should_trace_pid(id >> 32))
+        return 0;
     void ** memptr = (void **)PT_REGS_PARM1(ctx);
     size_t size = (size_t)PT_REGS_PARM3(ctx);
 
     u64 memptr64 = (u64)(size_t)memptr;
-    u32 tid = bpf_get_current_pid_tgid();
+    u32 tid = id & 0xFFFFFFFF;
     bpf_map_update_elem(&memptrs, &tid, &memptr64,BPF_ANY);
     return alloc_enter(ctx, size, POSIX_MEMALIGN);
 }
@@ -315,6 +340,8 @@ int mallocgc_register_enter(struct pt_regs *ctx) {
     u64 id  = bpf_get_current_pid_tgid();
     u32 tid = id & 0xFFFFFFFF;
     u32 pid = id >> 32;
+    if (!mem_should_trace_pid(pid))
+        return 0;
     u64 ts = bpf_ktime_get_ns();
     u32 memKey = 1;
     SystemConfig *memcfg = bpf_map_lookup_elem(&system_config, &memKey);
@@ -336,14 +363,16 @@ int mallocgc_register_enter(struct pt_regs *ctx) {
 
 SEC("uprobe/mallocgc_stack")
 int mallocgc_stack_enter(struct pt_regs *ctx) {
+    u64 id  = bpf_get_current_pid_tgid();
+    u32 tid = id & 0xFFFFFFFF;
+    u32 pid = id >> 32;
+    if (!mem_should_trace_pid(pid))
+        return 0;
     u64 size;
     // get first arm from stack
     if (bpf_probe_read_user(&size, sizeof(u64), (void*)((ctx->sp) + 8))) {
         return 0;
     }
-    u64 id  = bpf_get_current_pid_tgid();
-    u32 tid = id & 0xFFFFFFFF;
-    u32 pid = id >> 32;
     u64 ts = bpf_ktime_get_ns();
     u32 memKey = 1;
     SystemConfig *memcfg = bpf_map_lookup_elem(&system_config, &memKey);

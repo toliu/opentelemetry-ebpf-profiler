@@ -4,9 +4,11 @@ import (
 	"debug/buildinfo"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"unsafe"
 
 	cebpf "github.com/cilium/ebpf"
@@ -17,6 +19,7 @@ import (
 	"github.com/toliu/opentelemetry-ebpf-profiler/processmanager"
 	"github.com/toliu/opentelemetry-ebpf-profiler/reporter"
 	"github.com/toliu/opentelemetry-ebpf-profiler/reporter/hotspotmem"
+	"github.com/toliu/opentelemetry-ebpf-profiler/util"
 	"golang.org/x/exp/maps"
 )
 
@@ -34,17 +37,24 @@ type uprobe struct {
 	symbol              string
 	progEnter, progExit string
 	canFail             bool
-	pid                 int
-	opts                *link.UprobeOptions
 }
 
 const maxMemProfileRetries = 5
 
 // memProfileEntry tracks per-PID memory profiling hook state and retry count.
 type memProfileEntry struct {
-	links     []*link.Link
+	odfi      util.OnDiskFileIdentifier // 该 pid 所共享的文件级 uprobe；零值表示 hotspot 或无文件
+	hotspot   bool                      // 是否使用 per-pid hotspot profiling
 	failCount int
 	hooked    bool // true if hooks were successfully attached at least once
+}
+
+// memFileEntry 表示按文件（inode）挂载的一整套 uprobe，被多个 pid 共享。
+// refs 记录当前引用该文件的 pid 数量，归零时 detach。
+type memFileEntry struct {
+	lang  libpf.InterpreterType
+	links []*link.Link
+	refs  int
 }
 
 // loadUProbeUnwinders reuses large parts of loadPerfUnwinders. By default all eBPF programs
@@ -97,7 +107,7 @@ func loadUProbeUnwinders(coll *cebpf.CollectionSpec, ebpfProgs map[string]*cebpf
 func (t *Tracer) AttachUProbes(u *uprobe) ([]*link.Link, error) {
 	var resLinks []*link.Link
 	if enter, ok := t.ebpfProgs[u.progEnter]; ok {
-		if uprobeLink, err := u.exec.Uprobe(u.symbol, enter, u.opts); err != nil {
+		if uprobeLink, err := u.exec.Uprobe(u.symbol, enter, nil); err != nil {
 			if u.canFail {
 				return nil, nil
 			}
@@ -107,7 +117,7 @@ func (t *Tracer) AttachUProbes(u *uprobe) ([]*link.Link, error) {
 		}
 	}
 	if exit, ok := t.ebpfProgs[u.progExit]; ok {
-		if uRetProbeLink, err := u.exec.Uretprobe(u.symbol, exit, u.opts); err != nil {
+		if uRetProbeLink, err := u.exec.Uretprobe(u.symbol, exit, nil); err != nil {
 			if u.canFail {
 				return nil, nil
 			}
@@ -123,45 +133,51 @@ func (t *Tracer) AttachUProbes(u *uprobe) ([]*link.Link, error) {
 func (t *Tracer) detachMemProfile(pids ...libpf.PID) {
 	for _, pid := range pids {
 		mh := t.memProfileHooks.WLock()
-		if entry, ok := (*mh)[pid]; ok && entry.links != nil {
-			for _, _link := range entry.links {
-				if e := (*_link).Close(); e != nil {
-					log.Debugf("failed to close memprofile link{ pid:%d, link:%v, err: %v", pid, _link, e)
-				}
-			}
+		entry, ok := (*mh)[pid]
+		if ok {
+			delete(*mh, pid)
 		}
-		delete(*mh, pid)
 		t.memProfileHooks.WUnlock(&mh)
-		if r, ok := t.reporter.(reporter.HotspotMemReporter); ok {
-			r.StopHotspotMemProfiling(int(pid))
+		if !ok {
+			continue
 		}
+
+		if entry.hotspot {
+			if r, ok := t.reporter.(reporter.HotspotMemReporter); ok {
+				r.StopHotspotMemProfiling(int(pid))
+			}
+		} else {
+			t.releaseFile(entry.odfi)
+		}
+		t.delMemPid(pid)
 		log.Tracef("detachMemProfile for pid %v", pid)
 	}
 }
 
 // StartCLikeMemProfiling starts mem profiling for c/c++/rust by attaching the programs to the hooks.
-func (t *Tracer) StartCLikeMemProfiling(exec *link.Executable, _ *processmanager.MemProfileMeta, pid int, opts *link.UprobeOptions) ([]*link.Link, error) {
+// uprobe 按文件（inode）全局挂载，不指定 pid，实际过滤由内核侧 mem_target_pids map 完成。
+func (t *Tracer) StartCLikeMemProfiling(exec *link.Executable) ([]*link.Link, error) {
 	var errs []error
 	var links []*link.Link
 	for _, u := range []*uprobe{
-		{exec, "malloc", "malloc_enter", "malloc_exit", false, pid, opts},
-		{exec, "calloc", "calloc_enter", "calloc_exit", false, pid, opts},
-		{exec, "realloc", "realloc_enter", "realloc_exit", false, pid, opts},
-		{exec, "mmap", "mmap_enter", "mmap_exit", true, pid, opts},
-		{exec, "posix_memalign", "posix_memalign_enter", "posix_memalign_exit", false, pid, opts},
-		{exec, "valloc", "valloc_enter", "valloc_exit", true, pid, opts},
-		{exec, "memalign", "memalign_enter", "memalign_exit", false, pid, opts},
+		{exec, "malloc", "malloc_enter", "malloc_exit", false},
+		{exec, "calloc", "calloc_enter", "calloc_exit", false},
+		{exec, "realloc", "realloc_enter", "realloc_exit", false},
+		{exec, "mmap", "mmap_enter", "mmap_exit", true},
+		{exec, "posix_memalign", "posix_memalign_enter", "posix_memalign_exit", false},
+		{exec, "valloc", "valloc_enter", "valloc_exit", true},
+		{exec, "memalign", "memalign_enter", "memalign_exit", false},
 		/* pvalloc在arm64上不存在,不需要挂载 */
-		{exec, "pvalloc", "pvalloc_enter", "pvalloc_exit", true, pid, opts},
-		{exec, "aligned_alloc", "aligned_alloc_enter", "aligned_alloc_exit", true, pid, opts},
-		{exec, "free", "free_enter", "", false, pid, opts},
-		{exec, "munmap", "munmap_enter", "", true, pid, opts},
+		{exec, "pvalloc", "pvalloc_enter", "pvalloc_exit", true},
+		{exec, "aligned_alloc", "aligned_alloc_enter", "aligned_alloc_exit", true},
+		{exec, "free", "free_enter", "", false},
+		{exec, "munmap", "munmap_enter", "", true},
 	} {
 		if ls, err := t.AttachUProbes(u); err != nil {
 			log.Debugf("failed to attach uprobe:%v, err:%v", u, err)
 			errs = append(errs, err)
 		} else {
-			log.Infof("c-like mem profiling attach uprobe on pid(%d) func(%s)", pid, u.symbol)
+			log.Infof("c-like mem profiling attach uprobe on func(%s)", u.symbol)
 			links = append(links, ls...)
 		}
 	}
@@ -169,37 +185,37 @@ func (t *Tracer) StartCLikeMemProfiling(exec *link.Executable, _ *processmanager
 }
 
 // StartGolangMemProfiling starts mem profiling for golang by attaching the programs to the hooks.
-func (t *Tracer) StartGolangMemProfiling(exec *link.Executable, info *processmanager.MemProfileMeta, pid int, opts *link.UprobeOptions) ([]*link.Link, error) {
+func (t *Tracer) StartGolangMemProfiling(exec *link.Executable, info *processmanager.MemProfileMeta) ([]*link.Link, error) {
 	prog := "mallocgc_register_enter"
 	if (runtime.GOARCH == "amd64" && info.MinorVersion < 17) ||
 		(runtime.GOARCH == "arm64" && info.MinorVersion < 18) {
 		prog = "mallocgc_stack_enter"
 	}
-	u := &uprobe{exec, "runtime.mallocgc", prog, "", false, pid, opts}
+	u := &uprobe{exec, "runtime.mallocgc", prog, "", false}
 	links, err := t.AttachUProbes(u)
 	if err != nil {
 		log.Debugf("failed to attach uprobe:%v, err:%v", u, err)
 	} else {
-		log.Infof("golang mem profiling attach uprobe on pid(%d) func(%s) on prog(%s)", pid, u.symbol, prog)
+		log.Infof("golang mem profiling attach uprobe on func(%s) on prog(%s)", u.symbol, prog)
 	}
 	return links, err
 }
 
 // StartPythonMemProfiling starts mem profiling for python by attaching the programs to the hooks.
-func (t *Tracer) StartPythonMemProfiling(exec *link.Executable, _ *processmanager.MemProfileMeta, pid int, opts *link.UprobeOptions) ([]*link.Link, error) {
+func (t *Tracer) StartPythonMemProfiling(exec *link.Executable) ([]*link.Link, error) {
 	var errs []error
 	var links []*link.Link
 	for _, u := range []*uprobe{
-		{exec, "PyObject_Malloc", "PyObject_Malloc_enter", "PyObject_Malloc_exit", false, pid, opts},
-		{exec, "PyObject_Calloc", "PyObject_Calloc_enter", "PyObject_Calloc_exit", false, pid, opts},
-		{exec, "PyObject_Realloc", "PyObject_Realloc_enter", "PyObject_Realloc_exit", false, pid, opts},
-		{exec, "PyObject_Free", "PyObject_Free_enter", "", false, pid, opts},
+		{exec, "PyObject_Malloc", "PyObject_Malloc_enter", "PyObject_Malloc_exit", false},
+		{exec, "PyObject_Calloc", "PyObject_Calloc_enter", "PyObject_Calloc_exit", false},
+		{exec, "PyObject_Realloc", "PyObject_Realloc_enter", "PyObject_Realloc_exit", false},
+		{exec, "PyObject_Free", "PyObject_Free_enter", "", false},
 	} {
 		if ls, err := t.AttachUProbes(u); err != nil {
 			log.Debugf("failed to attach uprobe:%v, err:%v", u, err)
 			errs = append(errs, err)
 		} else {
-			log.Infof("python mem profiling attach uprobe on pid(%d) func(%s)", pid, u.symbol)
+			log.Infof("python mem profiling attach uprobe on func(%s)", u.symbol)
 			links = append(links, ls...)
 		}
 	}
@@ -217,9 +233,9 @@ func (t *Tracer) hasMemProfileHooks(pid libpf.PID) bool {
 	return entry.hooked || entry.failCount >= maxMemProfileRetries
 }
 
-func (t *Tracer) updateMemProfileHooks(pid libpf.PID, links []*link.Link) {
+func (t *Tracer) updateMemProfileHooks(pid libpf.PID, odfi util.OnDiskFileIdentifier, hotspot bool) {
 	mh := t.memProfileHooks.WLock()
-	(*mh)[pid] = &memProfileEntry{links: links, hooked: true}
+	(*mh)[pid] = &memProfileEntry{odfi: odfi, hotspot: hotspot, hooked: true}
 	t.memProfileHooks.WUnlock(&mh)
 }
 
@@ -237,27 +253,26 @@ func (t *Tracer) triggerMemProfile(p process.Process) error {
 		return nil
 	}
 
-	var startProfiling func(exec *link.Executable, info *processmanager.MemProfileMeta, pid int, opts *link.UprobeOptions) ([]*link.Link, error)
-	var exec *link.Executable
-	var execPath string
 	switch memProfileInfo.Lang {
 	case libpf.HotSpot:
 		cfg := &hotspotmem.OTLPProfilerConfig{
 			PID:           int(pid),
 			AllocInterval: t.memProfileBlock.Load(), //bytes
 		}
-		err := t.startHotspotMemProfiling(memProfileInfo, cfg)
-		if err != nil {
-			t.detachMemProfile(pid)
+		if err := t.startHotspotMemProfiling(memProfileInfo, cfg); err != nil {
 			return err
 		}
-		t.updateMemProfileHooks(pid, []*link.Link{})
+		t.updateMemProfileHooks(pid, util.OnDiskFileIdentifier{}, true)
 		return nil
+	case libpf.PHP, libpf.PHPJIT, libpf.Kernel, libpf.Ruby, libpf.Perl, libpf.V8, libpf.Dotnet:
+		return nil
+	}
+
+	var execPath string
+	switch memProfileInfo.Lang {
 	case libpf.Python:
-		startProfiling = t.StartPythonMemProfiling
 		execPath = memProfileInfo.LibPythonPath
 	case libpf.Golang:
-		startProfiling = t.StartGolangMemProfiling
 		execPath = memProfileInfo.ExecAbsPath
 		if memProfileInfo.MajorVersion == 0 {
 			newMemProfileInfo := *memProfileInfo
@@ -274,29 +289,127 @@ func (t *Tracer) triggerMemProfile(p process.Process) error {
 			newMemProfileInfo.MinorVersion = minor
 			memProfileInfo = &newMemProfileInfo
 		}
-	case libpf.PHP, libpf.PHPJIT, libpf.Kernel, libpf.Ruby, libpf.Perl, libpf.V8, libpf.Dotnet:
-		return nil
 	default:
-		startProfiling = t.StartCLikeMemProfiling
 		execPath = memProfileInfo.LibcPath
 	}
 	if execPath == "" {
 		return fmt.Errorf("unable to start memprofiling for process %d with empty executeable path: %v", pid, memProfileInfo)
 	}
+	if err := t.attachFileUprobes(pid, memProfileInfo, execPath); err != nil {
+		return err
+	}
+	return nil
+}
+
+// attachFileUprobes 把 pid 挂到其语言对应的文件级 uprobe 上。若该文件已挂载则仅
+// 增加引用计数并复用；否则创建（全局 uprobe，不指定 pid）。内核侧 mem_target_pids
+// map 决定当前进程是否被采样，因此在挂载前先写入该 pid。
+func (t *Tracer) attachFileUprobes(pid libpf.PID, info *processmanager.MemProfileMeta, execPath string) error {
+	odfi, err := fileIdent(execPath)
+	if err != nil {
+		return err
+	}
+	// 先写内核过滤 map：map 满时在此失败，从而不留 refs/probed 的悬空引用；
+	// 后续任何失败都会回滚该条目，保证 mem_target_pids 与实际挂载一致。
+	if err := t.putMemPid(pid); err != nil {
+		return err
+	}
+
+	fh := t.memFileHooks.WLock()
+	if entry, ok := (*fh)[odfi]; ok {
+		if entry.lang != info.Lang {
+			t.memFileHooks.WUnlock(&fh)
+			t.delMemPid(pid)
+			return fmt.Errorf("inode %d:%d already profiled as %s, not %s",
+				odfi.DeviceID, odfi.InodeNum, entry.lang, info.Lang)
+		}
+		entry.refs++
+		t.memFileHooks.WUnlock(&fh)
+		t.updateMemProfileHooks(pid, odfi, false)
+		return nil
+	}
+	t.memFileHooks.WUnlock(&fh)
+
 	exec, err := link.OpenExecutable(execPath)
 	if err != nil {
+		t.delMemPid(pid)
 		return err
 	}
-	var opts *link.UprobeOptions
-	if pid > 0 {
-		opts = &link.UprobeOptions{PID: int(pid)}
+
+	var links []*link.Link
+	switch info.Lang {
+	case libpf.Golang:
+		links, err = t.StartGolangMemProfiling(exec, info)
+	case libpf.Python:
+		links, err = t.StartPythonMemProfiling(exec)
+	default:
+		links, err = t.StartCLikeMemProfiling(exec)
 	}
-	links, err := startProfiling(exec, memProfileInfo, int(pid), opts)
 	if err != nil {
+		t.delMemPid(pid)
 		return err
 	}
-	t.updateMemProfileHooks(pid, links)
+
+	fh = t.memFileHooks.WLock()
+	(*fh)[odfi] = &memFileEntry{lang: info.Lang, links: links, refs: 1}
+	t.memFileHooks.WUnlock(&fh)
+
+	t.updateMemProfileHooks(pid, odfi, false)
 	return nil
+}
+
+// releaseFile 递减文件引用计数，归零时 detach 整个文件的 uprobe。
+func (t *Tracer) releaseFile(odfi util.OnDiskFileIdentifier) {
+	fh := t.memFileHooks.WLock()
+	entry, ok := (*fh)[odfi]
+	if !ok {
+		t.memFileHooks.WUnlock(&fh)
+		return
+	}
+	entry.refs--
+	if entry.refs <= 0 {
+		delete(*fh, odfi)
+		t.memFileHooks.WUnlock(&fh)
+		for _, _link := range entry.links {
+			if e := (*_link).Close(); e != nil {
+				log.Debugf("failed to close memprofile link: %v", e)
+			}
+		}
+		return
+	}
+	t.memFileHooks.WUnlock(&fh)
+}
+
+// putMemPid 将 pid 写入内核 mem_target_pids map，用于按 tgid 过滤采样。
+func (t *Tracer) putMemPid(pid libpf.PID) error {
+	if t.memTargetPids == nil {
+		return nil
+	}
+	key := uint32(pid)
+	one := uint8(1)
+	return t.memTargetPids.Update(unsafe.Pointer(&key), unsafe.Pointer(&one), cebpf.UpdateAny)
+}
+
+// delMemPid 将 pid 从内核 mem_target_pids map 删除。
+func (t *Tracer) delMemPid(pid libpf.PID) {
+	if t.memTargetPids == nil {
+		return
+	}
+	key := uint32(pid)
+	_ = t.memTargetPids.Delete(unsafe.Pointer(&key))
+}
+
+// fileIdent 返回文件的 dev+inode 标识，作为按文件去重挂载的 key。
+func fileIdent(path string) (util.OnDiskFileIdentifier, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return util.OnDiskFileIdentifier{}, err
+	}
+	sys, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || sys == nil {
+		return util.OnDiskFileIdentifier{}, fmt.Errorf("failed to get stat_t for %s", path)
+	}
+	return util.OnDiskFileIdentifier{DeviceID: sys.Dev, InodeNum: sys.Ino}, nil
 }
 
 func (t *Tracer) monitorMemProfilePids(keys *[]uint32) {

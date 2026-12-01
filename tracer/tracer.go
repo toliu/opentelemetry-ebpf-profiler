@@ -130,6 +130,8 @@ type Tracer struct {
 	// probabilisticThreshold holds the threshold for probabilistic profiling.
 	probabilisticThreshold uint
 	memProfileHooks        xsync.RWMutex[map[libpf.PID]*memProfileEntry]
+	memFileHooks           xsync.RWMutex[map[util.OnDiskFileIdentifier]*memFileEntry]
+	memTargetPids          *cebpf.Map
 	memProfileBlock        atomic.Uint64
 	profilingFilter        libpf.ProcessFilter
 }
@@ -324,6 +326,7 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 
 	perfEventList := []*perf.Event{}
 	memProfileHooks := map[libpf.PID]*memProfileEntry{}
+	memFileHooks := map[util.OnDiskFileIdentifier]*memFileEntry{}
 
 	t := &Tracer{
 		processManager:         processManager,
@@ -343,6 +346,8 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		probabilisticInterval:  cfg.ProbabilisticInterval,
 		probabilisticThreshold: cfg.ProbabilisticThreshold,
 		memProfileHooks:        xsync.NewRWMutex(memProfileHooks),
+		memFileHooks:           xsync.NewRWMutex(memFileHooks),
+		memTargetPids:          ebpfMaps["mem_target_pids"],
 	}
 
 	t.profilingFilter = cfg.ProfilingFilter
@@ -364,22 +369,31 @@ func (t *Tracer) Close() {
 	*events = nil
 	t.perfEntrypoints.WUnlock(&events)
 
-	mh := t.memProfileHooks.WLock()
-	for pid, entry := range *mh {
-		if entry == nil || entry.links == nil {
-			if r, ok := t.reporter.(reporter.HotspotMemReporter); ok {
-				r.StopHotspotMemProfiling(int(pid))
-			}
+	// 关闭所有按文件挂载的内存 uprobe。
+	fh := t.memFileHooks.WLock()
+	for _, entry := range *fh {
+		if entry == nil {
+			continue
 		}
-		if entry != nil {
-			for _, l := range entry.links {
-				if err := (*l).Close(); err != nil {
-					log.Errorf("Failed to close mem profile hook: %v", err)
-				}
+		for _, l := range entry.links {
+			if err := (*l).Close(); err != nil {
+				log.Errorf("Failed to close mem profile hook: %v", err)
 			}
 		}
 	}
-	mh = nil
+	clear(*fh)
+	t.memFileHooks.WUnlock(&fh)
+
+	// 停止所有 per-pid hotspot profiling。
+	mh := t.memProfileHooks.WLock()
+	if r, ok := t.reporter.(reporter.HotspotMemReporter); ok {
+		for pid, entry := range *mh {
+			if entry != nil && entry.hotspot {
+				r.StopHotspotMemProfiling(int(pid))
+			}
+		}
+	}
+	clear(*mh)
 	t.memProfileHooks.WUnlock(&mh)
 
 	// Avoid resource leakage by closing all kernel hooks.

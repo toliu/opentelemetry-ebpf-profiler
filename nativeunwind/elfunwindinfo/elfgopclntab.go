@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"debug/buildinfo"
 	"debug/elf"
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"unsafe"
@@ -44,6 +45,12 @@ const (
 	magicGo1_16 = 0xfffffffa
 	magicGo1_18 = 0xfffffff0
 	magicGo1_20 = 0xfffffff1
+
+	// Offset of the text field in moduledata struct for Go 1.16+
+	// https://github.com/golang/go/blob/release-branch.go1.16/src/runtime/symtab.go#L370
+	textOffset = 22 * 8
+	// section name for the module data for Go 1.26+
+	moduleDataSectionName = ".go.module"
 )
 
 // pclntabHeader is the Golang pclntab header structure
@@ -465,6 +472,16 @@ func (ee *elfExtractor) parseGoPclntab() error {
 		functab = data[hdr118.pclnOffset:]
 		funcdata = functab
 		textStart = hdr118.textStart
+		if textStart == 0 {
+			// Starting from Go 1.26, textStart address in pclntab is always set to 0.
+			// Therefore we need to get it from either `runtime.text` symbol or moduledata.
+			// Note that it does not always match the address of `.text` section
+			// (for example with cgo binaries or when built with -linkmode=external).
+			textStart, err = findTextStart(ef)
+			if err != nil {
+				return fmt.Errorf("failed to find text start: %w", err)
+			}
+		}
 		funSize = unsafe.Sizeof(pclntabFunc118{})
 		// With the change of the type of the first field of _func in Go 1.18, this
 		// value is now hard coded.
@@ -596,6 +613,24 @@ func (ee *elfExtractor) parseGoPclntab() error {
 	})
 
 	return nil
+}
+
+// findTextStart returns the address of the text segment for a Go binary.
+// Starting from Go 1.26, the textStart field in pclntab is always set to 0,
+// so the address must be read from moduledata, which has its own `.go.module` section.
+func findTextStart(ef *pfelf.File) (uintptr, error) {
+	moduleDataSection := ef.Section(moduleDataSectionName)
+	if moduleDataSection == nil || moduleDataSection.Type == elf.SHT_NOBITS {
+		return 0, fmt.Errorf("could not find %s section or it is empty", moduleDataSectionName)
+	}
+
+	var textBytes [8]byte
+	if _, err := moduleDataSection.ReadAt(textBytes[:], textOffset); err != nil {
+		return 0, fmt.Errorf("could not read %s section at offset %v: %w",
+			moduleDataSectionName, textOffset, err)
+	}
+
+	return uintptr(binary.LittleEndian.Uint64(textBytes[:])), nil
 }
 
 // parseX86pclntabFunc extracts interval information from x86_64 based pclntabFunc.

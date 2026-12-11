@@ -233,6 +233,16 @@ func (t *Tracer) hasMemProfileHooks(pid libpf.PID) bool {
 	return entry.hooked || entry.failCount >= maxMemProfileRetries
 }
 
+// hasFailedMemProfile 判断该 pid 是否已失败过但尚未放弃重试。
+// 这类 pid 的重试由 ticker 的固定节奏驱动，channel 手动触发时跳过，
+// 避免高频 PID 事件瞬间耗尽重试次数。
+func (t *Tracer) hasFailedMemProfile(pid libpf.PID) bool {
+	mh := t.memProfileHooks.RLock()
+	entry := (*mh)[pid]
+	t.memProfileHooks.RUnlock(&mh)
+	return entry != nil && !entry.hooked && entry.failCount < maxMemProfileRetries
+}
+
 func (t *Tracer) updateMemProfileHooks(pid libpf.PID, odfi util.OnDiskFileIdentifier, hotspot bool) {
 	mh := t.memProfileHooks.WLock()
 	(*mh)[pid] = &memProfileEntry{odfi: odfi, hotspot: hotspot, hooked: true}
@@ -412,7 +422,7 @@ func fileIdent(path string) (util.OnDiskFileIdentifier, error) {
 	return util.OnDiskFileIdentifier{DeviceID: sys.Dev, InodeNum: sys.Ino}, nil
 }
 
-func (t *Tracer) monitorMemProfilePids(keys *[]uint32) {
+func (t *Tracer) monitorMemProfilePids(keys *[]uint32, manualTrigger bool) {
 	if t.memProfileBlock.Load() == 0 {
 		return
 	}
@@ -431,6 +441,11 @@ func (t *Tracer) monitorMemProfilePids(keys *[]uint32) {
 		}
 		currentTargetPids[pid] = struct{}{}
 		if t.hasMemProfileHooks(pid) {
+			continue
+		}
+		// 首次尝试由任意触发源驱动；失败后的重试仅由 ticker 触发，
+		// 保证重试严格按 MonitorInterval 的节奏进行，而不是被高频 PID 事件打满次数。
+		if manualTrigger && t.hasFailedMemProfile(pid) {
 			continue
 		}
 		*keys = append(*keys, pid.Hash32())

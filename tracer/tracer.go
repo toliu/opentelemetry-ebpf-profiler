@@ -1143,10 +1143,10 @@ func (t *Tracer) StartMapMonitors(ctx context.Context, traceOutChan chan<- *host
 
 	pidEvents := make([]uint32, 0)
 	periodiccaller.StartWithManualTrigger(ctx, t.intervals.MonitorInterval(),
-		t.triggerPIDProcessing, func(_ bool) {
+		t.triggerPIDProcessing, func(manualTrigger bool) {
 			t.enableEvent(support.EventTypeGenericPID)
 			t.monitorPIDEventsMap(&pidEvents)
-			t.monitorMemProfilePids(&pidEvents)
+			t.monitorMemProfilePids(&pidEvents, manualTrigger)
 
 			for _, ev := range pidEvents {
 				log.Tracef("=> PID: %v", ev)
